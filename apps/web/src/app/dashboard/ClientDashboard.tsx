@@ -5,7 +5,6 @@ import api from '@/lib/api';
 import {
   AnalysisData,
   AuthUser,
-  ClientListResponse,
   JournalEntry,
   MoodTrendPoint,
   MoodTrendResponse,
@@ -19,6 +18,7 @@ import {
   ThemeAnalysisResponse,
   ThemeCount,
 } from '@/lib/types';
+import { ClientGoalsPanel } from './components/ClientGoalsPanel';
 
 const ANALYTICS_DAY_OPTIONS = [7, 30, 90];
 const SUGGESTIONS_DAY_OPTIONS = [7, 14, 30, 60, 90];
@@ -27,6 +27,8 @@ const defaultPermissions: TherapistPermissions = {
   read_journals: true,
   view_analytics: true,
   add_notes: false,
+  view_goals: true,
+  suggest_goals: false,
 };
 
 const getTitle = (text: string) => text.split('\n')[0];
@@ -174,7 +176,9 @@ interface ClientDashboardProps {
 
 export function ClientDashboard({ user }: ClientDashboardProps) {
   const [entries, setEntries] = useState<JournalEntry[]>([]);
-  const [activeTab, setActiveTab] = useState<'journal' | 'analytics' | 'suggestions' | 'connections'>('journal');
+  const [activeTab, setActiveTab] = useState<
+    'journal' | 'analytics' | 'suggestions' | 'connections' | 'goals'
+  >('journal');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedEntry, setSelectedEntry] = useState<JournalEntry | null>(null);
   const [newEntryContent, setNewEntryContent] = useState('');
@@ -536,6 +540,7 @@ export function ClientDashboard({ user }: ClientDashboardProps) {
           { label: 'Journal', value: 'journal' },
           { label: 'Analytics', value: 'analytics' },
           { label: 'Suggestions', value: 'suggestions' },
+          { label: 'Goals', value: 'goals' },
           { label: 'Connections', value: 'connections' },
         ].map((tab) => (
           <button
@@ -796,6 +801,12 @@ export function ClientDashboard({ user }: ClientDashboardProps) {
       )}
 
       {activeTab === 'connections' && renderConnectionsTab()}
+
+      {activeTab === 'goals' && (
+        <div className="border rounded-lg p-4">
+          <ClientGoalsPanel />
+        </div>
+      )}
 
       {isModalOpen && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center">

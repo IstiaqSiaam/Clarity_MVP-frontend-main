@@ -118,6 +118,8 @@ export interface TherapistPermissions {
   read_journals: boolean;
   view_analytics: boolean;
   add_notes: boolean;
+  view_goals?: boolean;
+  suggest_goals?: boolean;
 }
 
 export interface TherapistInfo {
@@ -195,4 +197,117 @@ export interface ClientThemeBreakdownResponse {
   period: { start: string; end: string; days: number };
   total_entries: number;
   themes: { theme: string; count: number; percentage: number }[];
+}
+
+export type GoalCategory = 'mental_health' | 'behavioral' | 'social' | 'professional' | 'custom';
+
+export type GoalStatus = 'active' | 'completed' | 'paused' | 'abandoned';
+
+export interface GoalMilestone {
+  title: string;
+  completed: boolean;
+  completed_at?: string | null;
+}
+
+export interface GoalSummary {
+  id: string;
+  user_id: number;
+  title: string;
+  description: string;
+  category: GoalCategory | string;
+  target_date?: string | null;
+  status: GoalStatus | string;
+  progress: number;
+  milestones: GoalMilestone[];
+  created_at: string;
+  updated_at: string;
+  created_by: string;
+  completed_at?: string | null;
+}
+
+export interface GoalListResponse {
+  goals: GoalSummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface GoalProgressEntry {
+  id: string;
+  goal_id: string;
+  user_id: number;
+  progress: number;
+  note: string;
+  journal_entry_id?: string | null;
+  created_at: string;
+  created_by: string;
+}
+
+export interface GoalWithProgressResponse {
+  goal: GoalSummary;
+  progress_history: GoalProgressEntry[];
+}
+
+export interface CreateGoalPayload {
+  title: string;
+  description: string;
+  category: GoalCategory;
+  target_date?: string;
+  milestones?: GoalMilestone[];
+}
+
+export interface ProgressUpdatePayload {
+  progress: number;
+  note: string;
+  journal_entry_id?: string;
+}
+
+export interface GoalOverviewAnalytics {
+  total_goals: number;
+  by_status: Record<string, number>;
+  by_category: Record<string, number>;
+  completion_rate: number;
+  average_progress: number;
+  recently_completed: {
+    id: string;
+    title: string;
+    category: string;
+    completed_at: string;
+    days_to_complete?: number;
+  }[];
+}
+
+export interface TherapistGoalAnalytics {
+  client_id: number;
+  overview: {
+    total_goals: number;
+    by_status: Record<string, number>;
+    by_category: Record<string, number>;
+    completion_rate: number;
+    average_progress: number;
+  };
+  active_goals: {
+    count: number;
+    average_progress: number;
+    stalled_count: number;
+  };
+  stalled_goals: {
+    id: string;
+    title: string;
+    days_since_update: number;
+    current_progress: number;
+  }[];
+  therapist_suggested_goals: {
+    total_suggested: number;
+    completed: number;
+    active: number;
+    acceptance_rate: number;
+  };
+  recent_completions: {
+    goal_id: string;
+    title: string;
+    category: string;
+    completed_at: string;
+  }[];
 }

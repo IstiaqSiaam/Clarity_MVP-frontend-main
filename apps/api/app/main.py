@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.database import db_manager
-from app.routes import journal, auth, analytics, search, therapist, client
+from app.routes import journal, auth, analytics, search, therapist, client, goals
 
 
 @asynccontextmanager
@@ -48,7 +48,7 @@ app.include_router(analytics.router)
 app.include_router(search.router)
 app.include_router(therapist.router)
 app.include_router(client.router)
-
+app.include_router(goals.router)
 
 @app.get("/health")
 def health():

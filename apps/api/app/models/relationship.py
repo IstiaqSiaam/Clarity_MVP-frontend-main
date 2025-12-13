@@ -78,6 +78,9 @@ class PermissionsSchema(BaseModel):
     read_journals: bool = Field(default=True, description="Can read journal entries")
     view_analytics: bool = Field(default=True, description="Can view mood trends and analytics")
     add_notes: bool = Field(default=True, description="Can add session notes")
+    view_goals: bool = Field(default=True, description="Can view client goals")
+    suggest_goals: bool = Field(default=True, description="Can suggest goals to client")
+
 
 
 class InviteTherapistRequest(BaseModel):

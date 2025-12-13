@@ -22,6 +22,14 @@ from app.models.relationship import (
     SessionNoteList,
 )
 from app.models.journal import JournalEntryResponse, JournalEntryList
+from app.models.goals import (
+    GoalCreate,
+    GoalResponse,
+    GoalList,
+    GoalWithProgress,
+    ProgressResponse,
+    TherapistGoalNote,
+)
 
 router = APIRouter(prefix="/therapist", tags=["Therapist"])
 
@@ -783,3 +791,613 @@ async def get_client_session_notes(
         page=page,
         pages=pages
     )
+
+
+# ============================================================================
+# GOAL TRACKING ENDPOINTS
+# ============================================================================
+
+@router.get(
+    "/clients/{client_id}/goals",
+    response_model=GoalList,
+    summary="View client goals",
+    description="View all goals for a client. Requires 'view_goals' permission."
+)
+async def get_client_goals(
+    client_id: int,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    mongo_db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: Annotated[User, Depends(verify_therapist_user)],
+    status: Optional[str] = None,
+    page: int = 1,
+    limit: int = 20
+):
+    """
+    View all goals for a specific client.
+    
+    Requires:
+    - Active relationship with client
+    - 'view_goals' permission enabled
+    
+    Query Parameters:
+    - **status**: Filter by status (active, completed, paused, abandoned)
+    - **page**: Page number (default: 1)
+    - **limit**: Items per page (default: 20, max: 100)
+    
+    Returns paginated list of client's goals.
+    """
+    # Verify access and permission
+    await verify_client_access(
+        current_user.id,
+        client_id,
+        "view_goals",
+        db
+    )
+    
+    # Validate pagination
+    if page < 1:
+        page = 1
+    if limit < 1 or limit > 100:
+        limit = 20
+    
+    skip = (page - 1) * limit
+    
+    # Build query
+    query = {"user_id": client_id}
+    if status:
+        query["status"] = status
+    
+    # Get total count
+    total = await mongo_db.goals.count_documents(query)
+    
+    # Get goals
+    cursor = mongo_db.goals.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    goals = []
+    
+    async for doc in cursor:
+        goals.append(GoalResponse(
+            id=str(doc["_id"]),
+            user_id=doc["user_id"],
+            title=doc["title"],
+            description=doc["description"],
+            category=doc["category"],
+            target_date=doc.get("target_date"),
+            status=doc["status"],
+            progress=doc["progress"],
+            milestones=doc.get("milestones", []),
+            created_at=doc["created_at"],
+            updated_at=doc["updated_at"],
+            created_by=doc["created_by"],
+            completed_at=doc.get("completed_at")
+        ))
+    
+    # Calculate pages
+    total_pages = (total + limit - 1) // limit if total > 0 else 0
+    
+    return GoalList(
+        goals=goals,
+        total=total,
+        page=page,
+        page_size=limit,
+        total_pages=total_pages
+    )
+
+
+@router.get(
+    "/clients/{client_id}/goals/{goal_id}",
+    response_model=GoalWithProgress,
+    summary="View client goal with progress",
+    description="View a specific client goal with complete progress history. Requires 'view_goals' permission."
+)
+async def get_client_goal_detail(
+    client_id: int,
+    goal_id: str,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    mongo_db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: Annotated[User, Depends(verify_therapist_user)]
+):
+    """
+    View detailed information about a specific client goal.
+    
+    Requires:
+    - Active relationship with client
+    - 'view_goals' permission enabled
+    
+    Returns:
+    - Complete goal details
+    - Full progress history
+    - Any therapist notes on the goal
+    """
+    from bson.errors import InvalidId
+    
+    # Verify access and permission
+    await verify_client_access(
+        current_user.id,
+        client_id,
+        "view_goals",
+        db
+    )
+    
+    # Validate ObjectId
+    try:
+        oid = ObjectId(goal_id)
+    except InvalidId:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid goal ID format"
+        )
+    
+    # Get goal
+    goal_doc = await mongo_db.goals.find_one({"_id": oid, "user_id": client_id})
+    
+    if not goal_doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Goal not found"
+        )
+    
+    # Get progress history
+    progress_cursor = mongo_db.goal_progress.find(
+        {"goal_id": goal_id}
+    ).sort("created_at", 1)
+    
+    progress_history = []
+    async for prog in progress_cursor:
+        progress_history.append(ProgressResponse(
+            id=str(prog["_id"]),
+            goal_id=prog["goal_id"],
+            user_id=prog["user_id"],
+            progress=prog["progress"],
+            note=prog["note"],
+            journal_entry_id=prog.get("journal_entry_id"),
+            created_at=prog["created_at"],
+            created_by=prog["created_by"]
+        ))
+    
+    # Format goal response
+    goal = GoalResponse(
+        id=str(goal_doc["_id"]),
+        user_id=goal_doc["user_id"],
+        title=goal_doc["title"],
+        description=goal_doc["description"],
+        category=goal_doc["category"],
+        target_date=goal_doc.get("target_date"),
+        status=goal_doc["status"],
+        progress=goal_doc["progress"],
+        milestones=goal_doc.get("milestones", []),
+        created_at=goal_doc["created_at"],
+        updated_at=goal_doc["updated_at"],
+        created_by=goal_doc["created_by"],
+        completed_at=goal_doc.get("completed_at")
+    )
+    
+    return GoalWithProgress(
+        goal=goal,
+        progress_history=progress_history
+    )
+
+
+@router.post(
+    "/clients/{client_id}/goals",
+    response_model=GoalResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Suggest a goal to client",
+    description="Therapist suggests a new goal for the client. Requires 'suggest_goals' permission."
+)
+async def suggest_goal_to_client(
+    client_id: int,
+    goal_data: GoalCreate,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    mongo_db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: Annotated[User, Depends(verify_therapist_user)]
+):
+    """
+    Suggest a new goal for your client.
+    
+    Requires:
+    - Active relationship with client
+    - 'suggest_goals' permission enabled
+    
+    The goal will be created for the client with a note indicating it was
+    suggested by their therapist. Clients can modify or delete suggested goals.
+    """
+    # Verify access and permission
+    await verify_client_access(
+        current_user.id,
+        client_id,
+        "suggest_goals",
+        db
+    )
+    
+    # Create goal for client
+    goal_doc = {
+        "user_id": client_id,
+        "title": goal_data.title,
+        "description": goal_data.description,
+        "category": goal_data.category.value,
+        "target_date": goal_data.target_date,
+        "status": "active",
+        "progress": 0,
+        "milestones": [m.model_dump() for m in goal_data.milestones] if goal_data.milestones else [],
+        "created_at": datetime.utcnow(),
+        "updated_at": datetime.utcnow(),
+        "created_by": f"therapist:{current_user.id}",
+        "completed_at": None
+    }
+    
+    # Insert into MongoDB
+    result = await mongo_db.goals.insert_one(goal_doc)
+    
+    # Return response
+    return GoalResponse(
+        id=str(result.inserted_id),
+        user_id=goal_doc["user_id"],
+        title=goal_doc["title"],
+        description=goal_doc["description"],
+        category=goal_doc["category"],
+        target_date=goal_doc["target_date"],
+        status=goal_doc["status"],
+        progress=goal_doc["progress"],
+        milestones=goal_data.milestones or [],
+        created_at=goal_doc["created_at"],
+        updated_at=goal_doc["updated_at"],
+        created_by=goal_doc["created_by"],
+        completed_at=goal_doc["completed_at"]
+    )
+
+
+@router.post(
+    "/clients/{client_id}/goals/{goal_id}/notes",
+    response_model=ProgressResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add therapist note on goal progress",
+    description="Add your professional note on client's goal progress. Requires 'view_goals' permission."
+)
+async def add_therapist_goal_note(
+    client_id: int,
+    goal_id: str,
+    note_data: TherapistGoalNote,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    mongo_db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: Annotated[User, Depends(verify_therapist_user)]
+):
+    """
+    Add a professional note on the client's goal progress.
+    
+    Requires:
+    - Active relationship with client
+    - 'view_goals' permission enabled
+    
+    This creates a progress entry marked as coming from the therapist,
+    allowing you to document your observations about the client's progress.
+    """
+    from bson.errors import InvalidId
+    
+    # Verify access and permission
+    await verify_client_access(
+        current_user.id,
+        client_id,
+        "view_goals",
+        db
+    )
+    
+    # Validate goal ObjectId
+    try:
+        oid = ObjectId(goal_id)
+    except InvalidId:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid goal ID format"
+        )
+    
+    # Check goal exists
+    goal_doc = await mongo_db.goals.find_one({"_id": oid, "user_id": client_id})
+    
+    if not goal_doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Goal not found"
+        )
+    
+    # Create progress note (therapist doesn't change the progress %, just adds observation)
+    progress_doc = {
+        "goal_id": goal_id,
+        "user_id": client_id,
+        "progress": goal_doc["progress"],  # Keep current progress
+        "note": note_data.note,
+        "journal_entry_id": None,
+        "created_at": datetime.utcnow(),
+        "created_by": f"therapist:{current_user.id}"
+    }
+    
+    result = await mongo_db.goal_progress.insert_one(progress_doc)
+    
+    # Return response
+    return ProgressResponse(
+        id=str(result.inserted_id),
+        goal_id=goal_id,
+        user_id=client_id,
+        progress=progress_doc["progress"],
+        note=progress_doc["note"],
+        journal_entry_id=None,
+        created_at=progress_doc["created_at"],
+        created_by=progress_doc["created_by"]
+    )
+
+
+# ============================================================================
+# THERAPIST GOAL ANALYTICS ENDPOINTS
+# ============================================================================
+
+@router.get(
+    "/clients/{client_id}/goals/analytics",
+    summary="Get client goal analytics"
+)
+async def get_client_goal_analytics(
+    client_id: int,
+    mongo_db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    current_user: Annotated[RequiresAuth, Depends(verify_therapist_user)]
+):
+    """
+    Get comprehensive goal analytics for a specific client.
+    
+    Requires: view_goals permission
+    
+    Returns:
+    - Goal completion statistics
+    - Progress trends
+    - Category performance
+    - Stalled goals alert
+    - Therapist-suggested goals status
+    """
+    from collections import Counter
+    
+    # Verify access
+    await verify_client_access(
+        current_user.id,
+        client_id,
+        "view_goals",
+        db
+    )
+    
+    # Get all client goals
+    all_goals = await mongo_db.goals.find({"user_id": client_id}).to_list(length=None)
+    
+    if not all_goals:
+        return {
+            "client_id": client_id,
+            "total_goals": 0,
+            "message": "Client has not set any goals yet"
+        }
+    
+    # Basic statistics
+    status_counts = Counter(g["status"] for g in all_goals)
+    category_counts = Counter(g["category"] for g in all_goals)
+    
+    completed_goals = [g for g in all_goals if g["status"] == "completed"]
+    completion_rate = (len(completed_goals) / len(all_goals)) * 100 if all_goals else 0
+    
+    # Active goals analysis
+    active_goals = [g for g in all_goals if g["status"] == "active"]
+    avg_progress = sum(g["progress"] for g in active_goals) / len(active_goals) if active_goals else 0
+    
+    # Check for stalled goals
+    stalled_goals = []
+    for goal in active_goals:
+        progress_history = await mongo_db.goal_progress.find({
+            "goal_id": str(goal["_id"])
+        }).sort("created_at", -1).limit(1).to_list(length=1)
+        
+        if progress_history:
+            days_since_update = (datetime.utcnow() - progress_history[0]["created_at"]).days
+            if days_since_update >= 14:
+                stalled_goals.append({
+                    "id": str(goal["_id"]),
+                    "title": goal["title"],
+                    "days_since_update": days_since_update,
+                    "current_progress": goal["progress"]
+                })
+        elif (datetime.utcnow() - goal["created_at"]).days >= 14:
+            stalled_goals.append({
+                "id": str(goal["_id"]),
+                "title": goal["title"],
+                "days_since_update": (datetime.utcnow() - goal["created_at"]).days,
+                "current_progress": goal["progress"]
+            })
+    
+    # Therapist-suggested goals
+    therapist_suggested = [g for g in all_goals if g.get("created_by", "").startswith("therapist:")]
+    suggested_completed = [g for g in therapist_suggested if g["status"] == "completed"]
+    
+    # Recent completions
+    recent_completions = sorted(
+        [g for g in completed_goals if g.get("completed_at")],
+        key=lambda x: x["completed_at"],
+        reverse=True
+    )[:5]
+    
+    return {
+        "client_id": client_id,
+        "overview": {
+            "total_goals": len(all_goals),
+            "by_status": dict(status_counts),
+            "by_category": dict(category_counts),
+            "completion_rate": round(completion_rate, 2),
+            "average_progress": round(avg_progress, 2)
+        },
+        "active_goals": {
+            "count": len(active_goals),
+            "average_progress": round(avg_progress, 2),
+            "stalled_count": len(stalled_goals)
+        },
+        "stalled_goals": stalled_goals,
+        "therapist_suggested_goals": {
+            "total_suggested": len(therapist_suggested),
+            "completed": len(suggested_completed),
+            "active": len([g for g in therapist_suggested if g["status"] == "active"]),
+            "acceptance_rate": round((len(therapist_suggested) / len(all_goals) * 100) if all_goals else 0, 2)
+        },
+        "recent_completions": [
+            {
+                "id": str(g["_id"]),
+                "title": g["title"],
+                "category": g["category"],
+                "completed_at": g["completed_at"].isoformat(),
+                "days_to_complete": (g["completed_at"] - g["created_at"]).days
+            }
+            for g in recent_completions
+        ]
+    }
+
+
+@router.get(
+    "/dashboard/goals-summary",
+    summary="Get goals summary across all clients"
+)
+async def get_therapist_dashboard_goals_summary(
+    mongo_db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    current_user: Annotated[RequiresAuth, Depends(verify_therapist_user)]
+):
+    """
+    Get aggregated goal statistics across all clients for therapist dashboard.
+    
+    Returns:
+    - Total goals across all clients
+    - Completion rates
+    - Clients with stalled goals
+    - Recent goal completions
+    - Most successful goal categories
+    """
+    from collections import Counter, defaultdict
+    
+    # Get all clients
+    result = await db.execute(
+        select(ClientTherapistRelationship).where(
+            and_(
+                ClientTherapistRelationship.therapist_id == current_user.id,
+                ClientTherapistRelationship.status == RelationshipStatus.ACTIVE
+            )
+        )
+    )
+    relationships = result.scalars().all()
+    
+    if not relationships:
+        return {
+            "message": "No active clients",
+            "total_clients": 0
+        }
+    
+    client_ids = [r.client_id for r in relationships]
+    
+    # Get all goals for all clients
+    all_goals = await mongo_db.goals.find({
+        "user_id": {"$in": client_ids}
+    }).to_list(length=None)
+    
+    if not all_goals:
+        return {
+            "total_clients": len(client_ids),
+            "total_goals": 0,
+            "message": "No goals set by clients yet"
+        }
+    
+    # Aggregate statistics
+    total_goals = len(all_goals)
+    completed_goals = [g for g in all_goals if g["status"] == "completed"]
+    active_goals = [g for g in all_goals if g["status"] == "active"]
+    
+    overall_completion_rate = (len(completed_goals) / total_goals * 100) if total_goals else 0
+    
+    # Goals by category
+    category_stats = Counter(g["category"] for g in all_goals)
+    category_completion = defaultdict(lambda: {"total": 0, "completed": 0})
+    
+    for goal in all_goals:
+        cat = goal["category"]
+        category_completion[cat]["total"] += 1
+        if goal["status"] == "completed":
+            category_completion[cat]["completed"] += 1
+    
+    # Calculate completion rate per category
+    category_performance = [
+        {
+            "category": cat,
+            "total": stats["total"],
+            "completed": stats["completed"],
+            "completion_rate": round((stats["completed"] / stats["total"] * 100) if stats["total"] else 0, 2)
+        }
+        for cat, stats in category_completion.items()
+    ]
+    category_performance.sort(key=lambda x: x["completion_rate"], reverse=True)
+    
+    # Clients with stalled goals
+    clients_with_stalled = set()
+    for goal in active_goals:
+        progress_history = await mongo_db.goal_progress.find({
+            "goal_id": str(goal["_id"])
+        }).sort("created_at", -1).limit(1).to_list(length=1)
+        
+        days_stalled = 0
+        if progress_history:
+            days_stalled = (datetime.utcnow() - progress_history[0]["created_at"]).days
+        else:
+            days_stalled = (datetime.utcnow() - goal["created_at"]).days
+        
+        if days_stalled >= 14:
+            clients_with_stalled.add(goal["user_id"])
+    
+    # Recent completions across all clients
+    recent_completions = sorted(
+        [g for g in completed_goals if g.get("completed_at")],
+        key=lambda x: x["completed_at"],
+        reverse=True
+    )[:10]
+    
+    # Get client names for recent completions
+    client_user_ids = list(set(g["user_id"] for g in recent_completions))
+    result = await db.execute(
+        select(User).where(User.id.in_(client_user_ids))
+    )
+    users = {u.id: u for u in result.scalars().all()}
+    
+    recent_completions_with_names = [
+        {
+            "goal_id": str(g["_id"]),
+            "title": g["title"],
+            "category": g["category"],
+            "client_id": g["user_id"],
+            "client_name": users[g["user_id"]].name if g["user_id"] in users else "Unknown",
+            "completed_at": g["completed_at"].isoformat(),
+            "days_to_complete": (g["completed_at"] - g["created_at"]).days
+        }
+        for g in recent_completions
+    ]
+    
+    # Therapist-suggested goals statistics
+    therapist_suggested = [g for g in all_goals if g.get("created_by", "").startswith(f"therapist:{current_user.id}")]
+    suggested_completed = [g for g in therapist_suggested if g["status"] == "completed"]
+    
+    return {
+        "total_clients": len(client_ids),
+        "total_goals": total_goals,
+        "overview": {
+            "active": len(active_goals),
+            "completed": len(completed_goals),
+            "paused": len([g for g in all_goals if g["status"] == "paused"]),
+            "abandoned": len([g for g in all_goals if g["status"] == "abandoned"]),
+            "overall_completion_rate": round(overall_completion_rate, 2)
+        },
+        "category_performance": category_performance,
+        "alerts": {
+            "clients_with_stalled_goals": len(clients_with_stalled),
+            "total_stalled_goals": len([g for g in active_goals if (datetime.utcnow() - g.get("updated_at", g["created_at"])).days >= 14])
+        },
+        "therapist_contributions": {
+            "goals_suggested": len(therapist_suggested),
+            "suggestions_completed": len(suggested_completed),
+            "suggestion_completion_rate": round((len(suggested_completed) / len(therapist_suggested) * 100) if therapist_suggested else 0, 2)
+        },
+        "recent_completions": recent_completions_with_names
+    }

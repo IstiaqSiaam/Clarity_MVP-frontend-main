@@ -466,3 +466,518 @@ def _get_mood_label(sentiment: float) -> str:
         return "negative"
     else:
         return "very_negative"
+
+
+
+# ============================================================================
+# GOAL ANALYTICS ENDPOINTS
+# ============================================================================
+
+@router.get("/goals/overview")
+async def get_goals_overview(
+    db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: RequiresAuth
+) -> Dict[str, Any]:
+    """
+    Get overview of user's goal statistics.
+    
+    Returns:
+    - Total goals by status
+    - Completion rate
+    - Average progress
+    - Goals by category
+    - Recently completed goals
+    """
+    user_id = current_user.id
+    
+    # Get all goals
+    goals_collection = db.goals
+    all_goals = await goals_collection.find({"user_id": user_id}).to_list(length=None)
+    
+    if not all_goals:
+        return {
+            "total_goals": 0,
+            "by_status": {},
+            "by_category": {},
+            "completion_rate": 0.0,
+            "average_progress": 0.0,
+            "recently_completed": []
+        }
+    
+    # Count by status
+    status_counts = Counter(goal["status"] for goal in all_goals)
+    
+    # Count by category
+    category_counts = Counter(goal["category"] for goal in all_goals)
+    
+    # Calculate completion rate
+    completed_count = status_counts.get("completed", 0)
+    completion_rate = (completed_count / len(all_goals)) * 100 if all_goals else 0.0
+    
+    # Calculate average progress for active goals
+    active_goals = [g for g in all_goals if g["status"] == "active"]
+    average_progress = sum(g["progress"] for g in active_goals) / len(active_goals) if active_goals else 0.0
+    
+    # Get recently completed goals (last 5)
+    completed_goals = [g for g in all_goals if g["status"] == "completed" and g.get("completed_at")]
+    completed_goals.sort(key=lambda x: x.get("completed_at", datetime.min), reverse=True)
+    recently_completed = [
+        {
+            "id": str(g["_id"]),
+            "title": g["title"],
+            "category": g["category"],
+            "completed_at": g["completed_at"].isoformat(),
+            "days_to_complete": (g["completed_at"] - g["created_at"]).days
+        }
+        for g in completed_goals[:5]
+    ]
+    
+    return {
+        "total_goals": len(all_goals),
+        "by_status": dict(status_counts),
+        "by_category": dict(category_counts),
+        "completion_rate": round(completion_rate, 2),
+        "average_progress": round(average_progress, 2),
+        "recently_completed": recently_completed
+    }
+
+
+@router.get("/goals/completion-rates")
+async def get_goal_completion_rates(
+    db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: RequiresAuth
+) -> Dict[str, Any]:
+    """
+    Analyze goal completion rates by category and time period.
+    
+    Returns completion rates broken down by:
+    - Category
+    - Monthly trend
+    - Average time to completion
+    """
+    user_id = current_user.id
+    
+    goals_collection = db.goals
+    all_goals = await goals_collection.find({"user_id": user_id}).to_list(length=None)
+    
+    if not all_goals:
+        return {
+            "by_category": {},
+            "monthly_trend": [],
+            "average_days_to_complete": 0,
+            "fastest_completions": [],
+            "slowest_completions": []
+        }
+    
+    # Completion rate by category
+    category_stats = {}
+    for category in set(g["category"] for g in all_goals):
+        category_goals = [g for g in all_goals if g["category"] == category]
+        completed = len([g for g in category_goals if g["status"] == "completed"])
+        total = len(category_goals)
+        category_stats[category] = {
+            "total": total,
+            "completed": completed,
+            "completion_rate": round((completed / total * 100) if total > 0 else 0, 2)
+        }
+    
+    # Monthly completion trend (last 6 months)
+    completed_goals = [g for g in all_goals if g["status"] == "completed" and g.get("completed_at")]
+    monthly_data = {}
+    
+    for goal in completed_goals:
+        month_key = goal["completed_at"].strftime("%Y-%m")
+        if month_key not in monthly_data:
+            monthly_data[month_key] = 0
+        monthly_data[month_key] += 1
+    
+    # Sort by month and get last 6 months
+    monthly_trend = [
+        {"month": month, "completed": count}
+        for month, count in sorted(monthly_data.items())[-6:]
+    ]
+    
+    # Calculate average days to complete
+    completion_times = []
+    for goal in completed_goals:
+        if goal.get("completed_at") and goal.get("created_at"):
+            days = (goal["completed_at"] - goal["created_at"]).days
+            completion_times.append({
+                "goal_id": str(goal["_id"]),
+                "title": goal["title"],
+                "category": goal["category"],
+                "days": days
+            })
+    
+    avg_days = sum(ct["days"] for ct in completion_times) / len(completion_times) if completion_times else 0
+    
+    # Get fastest and slowest completions
+    completion_times.sort(key=lambda x: x["days"])
+    fastest = completion_times[:3] if len(completion_times) >= 3 else completion_times
+    slowest = completion_times[-3:] if len(completion_times) >= 3 else []
+    slowest.reverse()
+    
+    return {
+        "by_category": category_stats,
+        "monthly_trend": monthly_trend,
+        "average_days_to_complete": round(avg_days, 1),
+        "fastest_completions": fastest,
+        "slowest_completions": slowest
+    }
+
+
+@router.get("/goals/progress-velocity")
+async def get_goal_progress_velocity(
+    db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: RequiresAuth
+) -> Dict[str, Any]:
+    """
+    Analyze progress velocity for active goals.
+    
+    Returns:
+    - Progress per week for each active goal
+    - Stalled goals (no progress in 2+ weeks)
+    - Fast-moving goals (high velocity)
+    - Projected completion dates
+    """
+    user_id = current_user.id
+    
+    goals_collection = db.goals
+    progress_collection = db.goal_progress
+    
+    # Get active goals
+    active_goals = await goals_collection.find({
+        "user_id": user_id,
+        "status": "active"
+    }).to_list(length=None)
+    
+    if not active_goals:
+        return {
+            "active_goals_analysis": [],
+            "stalled_goals": [],
+            "fast_moving_goals": [],
+            "on_track_goals": []
+        }
+    
+    goal_velocities = []
+    
+    for goal in active_goals:
+        goal_id = str(goal["_id"])
+        
+        # Get progress history
+        progress_history = await progress_collection.find({
+            "goal_id": goal_id
+        }).sort("created_at", 1).to_list(length=None)
+        
+        if len(progress_history) < 2:
+            # Not enough data to calculate velocity
+            velocity = 0
+            last_update_days = (datetime.utcnow() - goal["created_at"]).days
+        else:
+            # Calculate velocity (progress per week)
+            first_update = progress_history[0]
+            last_update = progress_history[-1]
+            
+            days_between = (last_update["created_at"] - first_update["created_at"]).days
+            if days_between == 0:
+                days_between = 1
+            
+            progress_change = last_update["progress"] - first_update["progress"]
+            velocity = (progress_change / days_between) * 7  # Progress per week
+            
+            last_update_days = (datetime.utcnow() - last_update["created_at"]).days
+        
+        # Calculate projected completion
+        remaining_progress = 100 - goal["progress"]
+        if velocity > 0:
+            weeks_to_complete = remaining_progress / velocity
+            projected_date = datetime.utcnow() + timedelta(weeks=weeks_to_complete)
+        else:
+            projected_date = None
+        
+        goal_velocities.append({
+            "id": goal_id,
+            "title": goal["title"],
+            "category": goal["category"],
+            "current_progress": goal["progress"],
+            "velocity": round(velocity, 2),
+            "last_update_days_ago": last_update_days,
+            "projected_completion": projected_date.isoformat() if projected_date else None,
+            "updates_count": len(progress_history)
+        })
+    
+    # Categorize goals
+    stalled = [g for g in goal_velocities if g["last_update_days_ago"] >= 14]
+    fast_moving = [g for g in goal_velocities if g["velocity"] >= 10]
+    on_track = [g for g in goal_velocities if 0 < g["velocity"] < 10 and g["last_update_days_ago"] < 14]
+    
+    return {
+        "active_goals_analysis": goal_velocities,
+        "stalled_goals": stalled,
+        "fast_moving_goals": fast_moving,
+        "on_track_goals": on_track
+    }
+
+
+@router.get("/goals/mood-correlation")
+async def get_goal_mood_correlation(
+    db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: RequiresAuth,
+    days: int = Query(30, ge=7, le=365, description="Number of days to analyze")
+) -> Dict[str, Any]:
+    """
+    Analyze correlation between goal progress and mood/sentiment.
+    
+    Returns:
+    - Average mood on days with goal progress
+    - Average mood on days without goal progress
+    - Correlation insights
+    - Goal progress linked to journal entries
+    """
+    user_id = current_user.id
+    
+    # Calculate date range
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+    
+    # Get journal entries with sentiment analysis
+    journals_collection = db.journal_entries
+    journal_entries = await journals_collection.find({
+        "user_id": str(user_id),
+        "created_at": {"$gte": start_date, "$lte": end_date},
+        "analysis": {"$exists": True, "$ne": None}
+    }).to_list(length=None)
+    
+    # Get goal progress updates in the same period
+    progress_collection = db.goal_progress
+    progress_updates = await progress_collection.find({
+        "user_id": user_id,
+        "created_at": {"$gte": start_date, "$lte": end_date}
+    }).to_list(length=None)
+    
+    if not journal_entries:
+        return {
+            "error": "Not enough journal entries with sentiment analysis",
+            "days_analyzed": days,
+            "journal_entries_found": 0
+        }
+    
+    # Group by date
+    daily_sentiment = {}
+    daily_progress = {}
+    
+    for entry in journal_entries:
+        date_key = entry["created_at"].strftime("%Y-%m-%d")
+        sentiment = entry.get("analysis", {}).get("sentiment", 0.0)
+        
+        if date_key not in daily_sentiment:
+            daily_sentiment[date_key] = []
+        daily_sentiment[date_key].append(sentiment)
+    
+    for update in progress_updates:
+        date_key = update["created_at"].strftime("%Y-%m-%d")
+        if date_key not in daily_progress:
+            daily_progress[date_key] = []
+        daily_progress[date_key].append(update["progress"])
+    
+    # Calculate average sentiments
+    days_with_progress = [date for date in daily_progress.keys() if date in daily_sentiment]
+    days_without_progress = [date for date in daily_sentiment.keys() if date not in daily_progress]
+    
+    sentiment_with_progress = []
+    for date in days_with_progress:
+        avg_sentiment = sum(daily_sentiment[date]) / len(daily_sentiment[date])
+        sentiment_with_progress.append(avg_sentiment)
+    
+    sentiment_without_progress = []
+    for date in days_without_progress:
+        avg_sentiment = sum(daily_sentiment[date]) / len(daily_sentiment[date])
+        sentiment_without_progress.append(avg_sentiment)
+    
+    avg_sentiment_with = sum(sentiment_with_progress) / len(sentiment_with_progress) if sentiment_with_progress else 0
+    avg_sentiment_without = sum(sentiment_without_progress) / len(sentiment_without_progress) if sentiment_without_progress else 0
+    
+    # Calculate correlation strength
+    sentiment_difference = avg_sentiment_with - avg_sentiment_without
+    
+    # Generate insights
+    insights = []
+    if abs(sentiment_difference) > 0.2:
+        if sentiment_difference > 0:
+            insights.append({
+                "type": "positive_correlation",
+                "insight": f"Your mood tends to be {round(abs(sentiment_difference) * 100, 1)}% better on days when you update your goals. Keep up the momentum!"
+            })
+        else:
+            insights.append({
+                "type": "negative_correlation",
+                "insight": "You tend to update goals more on challenging days. This shows great commitment to growth during difficult times."
+            })
+    else:
+        insights.append({
+            "type": "neutral_correlation",
+            "insight": "Your goal progress and mood appear independent. You're maintaining consistency regardless of how you feel!"
+        })
+    
+    # Find progress updates linked to journal entries
+    linked_progress = [p for p in progress_updates if p.get("journal_entry_id")]
+    
+    return {
+        "days_analyzed": days,
+        "days_with_goal_progress": len(days_with_progress),
+        "days_without_goal_progress": len(days_without_progress),
+        "average_sentiment_with_progress": round(avg_sentiment_with, 3),
+        "average_sentiment_without_progress": round(avg_sentiment_without, 3),
+        "sentiment_difference": round(sentiment_difference, 3),
+        "correlation_strength": "strong" if abs(sentiment_difference) > 0.3 else "moderate" if abs(sentiment_difference) > 0.15 else "weak",
+        "insights": insights,
+        "progress_updates_linked_to_journal": len(linked_progress),
+        "total_progress_updates": len(progress_updates)
+    }
+
+
+@router.get("/goals/insights")
+async def get_goal_insights(
+    db: Annotated[AsyncIOMotorDatabase, Depends(get_database)],
+    current_user: RequiresAuth
+) -> Dict[str, Any]:
+    """
+    Generate actionable insights about user's goal patterns.
+    
+    Returns personalized recommendations based on:
+    - Goal setting patterns
+    - Completion success by category
+    - Progress consistency
+    - Best performing goal types
+    """
+    user_id = current_user.id
+    
+    goals_collection = db.goals
+    progress_collection = db.goal_progress
+    
+    # Get all goals
+    all_goals = await goals_collection.find({"user_id": user_id}).to_list(length=None)
+    
+    if not all_goals:
+        return {
+            "insights": [{
+                "type": "getting_started",
+                "title": "Start Your Goal Journey",
+                "message": "You haven't set any goals yet. Start by creating a goal that matters to you!",
+                "priority": "high"
+            }]
+        }
+    
+    insights = []
+    
+    # Insight 1: Most successful category
+    completed_goals = [g for g in all_goals if g["status"] == "completed"]
+    if completed_goals:
+        category_success = Counter(g["category"] for g in completed_goals)
+        best_category = category_success.most_common(1)[0][0]
+        insights.append({
+            "type": "category_strength",
+            "title": "Your Strength Area",
+            "message": f"You're most successful with {best_category.replace('_', ' ')} goals. Consider setting more in this area!",
+            "priority": "medium"
+        })
+    
+    # Insight 2: Stalled goals detection
+    active_goals = [g for g in all_goals if g["status"] == "active"]
+    stalled_count = 0
+    
+    for goal in active_goals:
+        progress_history = await progress_collection.find({
+            "goal_id": str(goal["_id"])
+        }).sort("created_at", -1).limit(1).to_list(length=1)
+        
+        if progress_history:
+            days_since_update = (datetime.utcnow() - progress_history[0]["created_at"]).days
+            if days_since_update >= 14:
+                stalled_count += 1
+        elif (datetime.utcnow() - goal["created_at"]).days >= 14:
+            stalled_count += 1
+    
+    if stalled_count > 0:
+        insights.append({
+            "type": "stalled_goals",
+            "title": "Goals Need Attention",
+            "message": f"You have {stalled_count} goal(s) without progress in 2+ weeks. Small steps forward matter!",
+            "priority": "high"
+        })
+    
+    # Insight 3: Goal load analysis
+    if len(active_goals) > 5:
+        insights.append({
+            "type": "goal_overload",
+            "title": "Consider Focusing",
+            "message": f"You have {len(active_goals)} active goals. Research shows focusing on 3-5 goals increases success rates.",
+            "priority": "medium"
+        })
+    elif len(active_goals) == 0 and len(completed_goals) > 0:
+        insights.append({
+            "type": "ready_for_more",
+            "title": "Ready for New Challenges",
+            "message": "You've completed goals but have none active. Time to set a new challenge!",
+            "priority": "high"
+        })
+    
+    # Insight 4: Completion rate
+    if len(all_goals) >= 3:
+        completion_rate = (len(completed_goals) / len(all_goals)) * 100
+        if completion_rate >= 60:
+            insights.append({
+                "type": "high_achiever",
+                "title": "Excellent Progress",
+                "message": f"You've completed {round(completion_rate, 1)}% of your goals. You're building great momentum!",
+                "priority": "low"
+            })
+        elif completion_rate < 30:
+            insights.append({
+                "type": "completion_challenge",
+                "title": "Adjust Your Approach",
+                "message": "Your completion rate is lower than average. Try setting smaller, more achievable milestones.",
+                "priority": "high"
+            })
+    
+    # Insight 5: Milestone usage
+    goals_with_milestones = [g for g in all_goals if g.get("milestones")]
+    if len(goals_with_milestones) == 0 and len(all_goals) >= 2:
+        insights.append({
+            "type": "use_milestones",
+            "title": "Try Breaking Down Goals",
+            "message": "Add milestones to your goals! They make progress more visible and increase completion rates by 40%.",
+            "priority": "medium"
+        })
+    
+    # Insight 6: Progress consistency
+    all_progress = await progress_collection.find({
+        "user_id": user_id
+    }).sort("created_at", -1).limit(30).to_list(length=30)
+    
+    if len(all_progress) >= 5:
+        recent_dates = [p["created_at"] for p in all_progress[:5]]
+        if len(recent_dates) >= 2:
+            avg_days_between = sum(
+                (recent_dates[i] - recent_dates[i+1]).days 
+                for i in range(len(recent_dates)-1)
+            ) / (len(recent_dates) - 1)
+            
+            if avg_days_between <= 3:
+                insights.append({
+                    "type": "consistent_tracker",
+                    "title": "Consistency Champion",
+                    "message": "You're updating goals regularly! This consistency is key to long-term success.",
+                    "priority": "low"
+                })
+    
+    # Sort by priority
+    priority_order = {"high": 0, "medium": 1, "low": 2}
+    insights.sort(key=lambda x: priority_order.get(x["priority"], 3))
+    
+    return {
+        "insights": insights,
+        "total_goals": len(all_goals),
+        "active_goals": len(active_goals),
+        "completed_goals": len(completed_goals)
+    }
